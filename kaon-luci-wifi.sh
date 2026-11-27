@@ -124,7 +124,7 @@ ow /sbin/uci commit rpcd
 stop_ours /sbin/rpcd
 launch "$root/tmp/rpcd.log" /sbin/rpcd
 n=0
-until ow /bin/ubus list kaon.wifi | grep -qx kaon.wifi; do
+until ow /bin/ubus list kaon.wifi 2>/dev/null | grep -qx kaon.wifi; do
     n=$((n+1))
     if [ "$n" -ge 8 ]; then cat "$root/tmp/rpcd.log" >&2; exit 1; fi
     sleep 1
@@ -153,7 +153,18 @@ sleep 1
 kill -0 "$webpid" || { cat "$root/tmp/kaon-uhttpd.log" >&2; exit 1; }
 url=http://$endpoint
 /bin/curl --noproxy '*' -fsS --max-time 8 "$url/" | grep -q "$route" || { echo 'A kezdőlap nem érhető el a KAON LAN-címén.' >&2; cat "$root/tmp/kaon-uhttpd.log" >&2; exit 1; }
-/bin/curl --noproxy '*' -fsSL --max-time 10 "$url$route" | grep -q 'luci_password' || { echo 'A LuCI bejelentkező oldal nem válaszolt.' >&2; cat "$root/tmp/kaon-uhttpd.log" >&2; exit 1; }
+# LuCI serves its sign-in form with 403 and a login-required header.
+probe="$root/tmp/kaon-luci-login"
+http_code=$(/bin/curl --noproxy '*' -sS --max-time 10 -D "$probe.headers" -o "$probe.html" -w '%{http_code}' "$url$route") || {
+    echo 'A LuCI HTTP-kapcsolat sikertelen.' >&2
+    cat "$root/tmp/kaon-uhttpd.log" >&2
+    exit 1
+}
+if [ "$http_code" != 403 ] || ! bb grep -iq '^X-LuCI-Login-Required:[[:space:]]*yes[[:space:]]*$' "$probe.headers" || ! bb grep -Fq 'name="luci_password"' "$probe.html"; then
+    echo "Nem a várt LuCI belépőűrlap érkezett (HTTP $http_code). Válasz: $probe.headers és $probe.html" >&2
+    cat "$root/tmp/kaon-uhttpd.log" >&2
+    exit 1
+fi
 # Limit the allowance to the known br0 subnet and the requested local socket.
 set -- INPUT -i br0 -s 192.168.0.0/23 -d "$lan/32" -p tcp --dport "$port" -j ACCEPT
 if ! /bin/iptables -C "$@" 2>/dev/null; then
