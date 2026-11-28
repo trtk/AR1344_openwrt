@@ -5,6 +5,7 @@ import hashlib
 import io
 import stat
 import struct
+import subprocess
 import tarfile
 import zlib
 from pathlib import Path
@@ -58,13 +59,19 @@ start() {
 }
 '''
 
-def donor_files(nand):
+LAN_DONOR = {
+    'opt/kaon/vlanctl': (842, 30424, '1e486e57da93d5b3c623c0a9a90dbae6d5f8e45cf6c0a21aabdcf198baa7ce8e'),
+    'opt/kaon/libvlanctl.so': (1485, 34372, '7783329124c846b6c10d0f8caf913d424dc9a80e18defb17857b636bc103df43'),
+}
+
+
+def donor_files(nand, files=DONOR):
     with nand.open('rb') as src:
         src.seek(0x100000)
         slot = src.read(0x3080000)
     if hashlib.sha256(slot).hexdigest() != SLOT_SHA:
         raise ValueError('Expected the verified AR1344_REV06 first firmware slot without OOB')
-    blocks = {ino: {} for ino, _, _ in DONOR.values()}
+    blocks = {ino: {} for ino, _, _ in files.values()}
     sizes = {}
     for off in range(0, len(slot), 0x20000):
         peb = slot[off:off + 0x20000]
@@ -98,7 +105,7 @@ def donor_files(nand):
                 if codec not in (0, 2):
                     raise ValueError(f'Unsupported compression for inode {ino}')
                 pages[page] = seq, zlib.decompress(node[48:], -15) if codec else node[48:]
-    for path, (ino, expected_size, expected_hash) in DONOR.items():
+    for path, (ino, expected_size, expected_hash) in files.items():
         size = sizes[ino][1]
         data = bytearray(size)
         for page, (_, payload) in blocks[ino].items():
@@ -107,7 +114,7 @@ def donor_files(nand):
             raise ValueError(f'Invalid vendor file: {path}')
         yield path, data
 
-def archive(tgz, nand):
+def archive(tgz, nand, management_lan=False):
     out = io.BytesIO()
     inode = 0
     def pad():
@@ -137,13 +144,20 @@ def archive(tgz, nand):
             else:
                 raise ValueError(f'Unexpected archive member {path}')
     if nand:
-        for path, data in donor_files(nand):
+        files = {**DONOR, **LAN_DONOR} if management_lan else DONOR
+        for path, data in donor_files(nand, files):
             for parent in reversed(Path(path).parents):
                 directory = str(parent)
                 if directory != '.' and directory not in directories:
                     entry(directory, stat.S_IFDIR | 0o755)
                     directories.add(directory)
             entry(path, stat.S_IFREG | (0o755 if path.startswith('opt/') else 0o644), data)
+    if management_lan:
+        profile = Path(__file__).with_name('management-lan.sh')
+        entry('usr/share/kaon', stat.S_IFDIR | 0o755)
+        for mode in ('network', 'rules'):
+            data = subprocess.check_output(['sh', str(profile), mode])
+            entry('usr/share/kaon/' + mode, stat.S_IFREG | 0o644, data)
     entry('dev/console', stat.S_IFCHR | 0o600, major=5, minor=1)
     entry('dev/null', stat.S_IFCHR | 0o666, major=1, minor=3)
     entry('init', stat.S_IFLNK | 0o777, b'/sbin/init')
@@ -157,11 +171,15 @@ if __name__ == '__main__':
     parser.add_argument('rootfs', type=Path)
     parser.add_argument('output', type=Path)
     parser.add_argument('--nand', type=Path)
+    parser.add_argument('--management-lan', action='store_true',
+                        help='include vlanctl and the staged KAON LAN profile in the test archive')
     args = parser.parse_args()
+    if args.management_lan and not args.nand:
+        parser.error('--management-lan requires --nand')
     tgz = args.rootfs.read_bytes()
     if hashlib.sha256(tgz).hexdigest() != ROOTFS_SHA:
         parser.error('Expected the official OpenWrt 24.10.2 armsr/armv7 rootfs archive')
-    image = archive(tgz, args.nand)
+    image = archive(tgz, args.nand, args.management_lan)
     with args.output.open('xb') as dest:
         dest.write(image)
     print(hashlib.sha256(image).hexdigest(), args.output)
